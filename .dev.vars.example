@@ -1,0 +1,11 @@
+# Copy to .dev.vars for local development. Never commit .dev.vars.
+ADMIN_TOKEN=replace-with-a-long-random-string
+AI_GATEWAY_TOKEN=
+APINEX_API_KEY=
+COMETAPI_API_KEY=
+AIMLAPI_API_KEY=
+OPENAI_API_KEY=
+ANTHROPIC_API_KEY=
+GOOGLE_AI_STUDIO_API_KEY=
+OPENROUTER_API_KEY=
+MEM0_API_KEY=
