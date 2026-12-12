@@ -4,6 +4,7 @@ export class RouterError extends Error {
     public code: string,
     message: string,
     public details?: unknown,
+    public headers?: Record<string, string>,
   ) {
     super(message);
     this.name = "RouterError";

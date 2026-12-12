@@ -1,13 +1,13 @@
 import type { Context } from "hono";
 import { z } from "zod";
-import type { Env, Lane } from "../types";
+import type { AuthContext, Env, Lane } from "../types";
 import { authenticate, resolveCaps } from "../core/auth";
 import { loadLanes, laneUsable } from "../core/catalog";
 import { chooseLane, lastUserText } from "../core/router";
-import { actualCostUsd, estimateInputTokens, readUsage } from "../core/cost";
+import { actualCostUsd, estimateInputTokens, expectedTokens, expectedUsd, readUsage } from "../core/cost";
 import { classifyError, dispatch, retryAfterMs } from "../core/dispatch";
 import { exactCacheKey, readExactCache, writeExactCache } from "../core/cache";
-import { release, reserve, sessionCall, settle } from "../core/budget";
+import { release, reserve, sessionCall, settle, topUp, type ReserveFailure } from "../core/budget";
 import { injectMemory, recallMemory, rememberTurn, wantsMemory } from "../core/memory";
 import { RouterError } from "../core/errors";
 import { redactSecrets, sha256Hex } from "../core/util";
@@ -197,41 +197,43 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
     }
   }
 
-  const caps = resolveCaps(c.env, auth);
-  const amount = decision.reserveUsd;
-  const tenantRes = await reserve(c.env, auth.tenantId, {
-    tenantId: auth.tenantId,
-    agentId: auth.agentId,
-    taskId,
-    amount,
-    caps,
-    scope: "tenant",
-  });
-  if (!tenantRes.ok) throw new RouterError(402, tenantRes.code, tenantRes.message);
-
-  const globalRes = await reserve(c.env, "__global__", {
-    tenantId: auth.tenantId,
-    agentId: auth.agentId,
-    taskId,
-    amount,
-    caps,
-    scope: "global",
-  });
-  if (!globalRes.ok) {
-    await release(c.env, auth.tenantId, tenantRes.reservationId);
-    throw new RouterError(402, globalRes.code, globalRes.message);
+  const held = await holdBudget(c.env, auth, taskId, decision.lane, decision.candidates, inputTokens, maxOutput);
+  if (!held.ok) {
+    const error = budgetError(held.failure);
+    c.executionCtx.waitUntil(logRequest(c.env, {
+      requestId,
+      tenantId: auth.tenantId,
+      agentId: auth.agentId,
+      sessionId,
+      laneId: held.failure.laneId ?? "none",
+      requestedModel: virtualModel,
+      inputTokens,
+      outputTokens: 0,
+      costUsd: 0,
+      savedUsd: 0,
+      cacheStatus: "none",
+      status: error.status,
+      latencyMs: Date.now() - startedAt,
+      reason: decision.reason,
+      errorCode: error.code,
+    }));
+    throw error;
   }
+
+  const hold = held.hold;
+  const amount = hold.amountUsd;
+  const downgraded = hold.lane.id !== decision.lane.id;
 
   const releaseBoth = async (): Promise<void> => {
     await Promise.allSettled([
-      release(c.env, auth.tenantId, tenantRes.reservationId),
-      release(c.env, "__global__", globalRes.reservationId),
+      release(c.env, auth.tenantId, hold.tenantReservationId),
+      release(c.env, "__global__", hold.globalReservationId),
     ]);
   };
-  const settleBoth = async (usd: number): Promise<void> => {
+  const settleBoth = async (usd: number, tokens: number): Promise<void> => {
     await Promise.allSettled([
-      settle(c.env, auth.tenantId, tenantRes.reservationId, usd),
-      settle(c.env, "__global__", globalRes.reservationId, usd),
+      settle(c.env, auth.tenantId, hold.tenantReservationId, usd, tokens),
+      settle(c.env, "__global__", hold.globalReservationId, usd, tokens),
     ]);
   };
 
@@ -241,13 +243,29 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
   if (!upstreamBody.max_tokens && !upstreamBody.max_completion_tokens) upstreamBody.max_tokens = maxOutput;
 
   let upstream: Response | null = null;
-  let lane = decision.lane;
+  let lane = hold.lane;
   let lastError = "";
+  let reservedUsd = hold.amountUsd;
+  let reservedTokens = hold.tokens;
+  const attempts = [hold.lane, ...decision.candidates.filter((candidate) => candidate.id !== hold.lane.id)];
 
-  for (const candidate of decision.candidates) {
-    if (candidate.id !== decision.lane.id) {
+  for (const candidate of attempts) {
+    if (candidate.id !== hold.lane.id) {
       const cooling = (await sessionCall(c.env, sessionId, "/cooling", { laneId: candidate.id })) as { cooling: boolean };
       if (cooling.cooling) continue;
+
+      // A fallback can cost more than the lane we held. Raise the hold first,
+      // or skip the lane. The minute bucket must stay honest.
+      const extraUsd = Math.max(0, expectedUsd(candidate, inputTokens, maxOutput) - reservedUsd);
+      const extraTokens = Math.max(0, expectedTokens(candidate, inputTokens, maxOutput) - reservedTokens);
+      if (extraUsd > 0 || extraTokens > 0) {
+        const raised = await topUp(c.env, auth.tenantId, hold.tenantReservationId, extraUsd, extraTokens, resolveCaps(c.env, auth));
+        if (!raised.ok) continue;
+        const globalRaised = await topUp(c.env, "__global__", hold.globalReservationId, extraUsd, extraTokens, resolveCaps(c.env, auth));
+        if (!globalRaised.ok) continue;
+        reservedUsd += extraUsd;
+        reservedTokens += extraTokens;
+      }
     }
 
     try {
@@ -309,8 +327,8 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
       agentId: auth.agentId,
       inputTokens,
       requestId,
-      tenantReservationId: tenantRes.reservationId,
-      globalReservationId: globalRes.reservationId,
+      tenantReservationId: hold.tenantReservationId,
+      globalReservationId: hold.globalReservationId,
       messages,
       virtualModel,
       memoryOn,
@@ -321,6 +339,7 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
       status: 200,
       headers: {
         ...responseHeaders(c.env, lane.id, requestId, amount),
+        ...downgradeHeaders(downgraded, hold.lane.id),
         "content-type": "text/event-stream; charset=utf-8",
         "cache-control": "no-cache",
         "x-accel-buffering": "no",
@@ -349,7 +368,7 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
 
   const usage = readUsage(payload, inputTokens);
   const charged = actualCostUsd(lane, usage);
-  await settleBoth(charged);
+  await settleBoth(charged, usage.inputTokens + usage.outputTokens + usage.reasoningTokens);
 
   const assistantText = extractAssistantText(payload);
   const toolCalls = (payload as { choices?: Array<{ message?: { tool_calls?: unknown } }> })
@@ -398,6 +417,7 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
 
   return c.json(payload, 200, {
     ...responseHeaders(c.env, lane.id, requestId, amount),
+    ...downgradeHeaders(downgraded, hold.lane.id),
     "x-tisr-cost-usd": charged.toFixed(6),
   });
 }
@@ -457,9 +477,10 @@ async function finalizeStream(stream: ReadableStream<Uint8Array>, opts: StreamOp
         };
 
     const charged = actualCostUsd(opts.lane, parsed);
+    const billedTokens = parsed.inputTokens + parsed.outputTokens + parsed.reasoningTokens;
     await Promise.allSettled([
-      settle(opts.env, opts.tenantId, opts.tenantReservationId, charged),
-      settle(opts.env, "__global__", opts.globalReservationId, charged),
+      settle(opts.env, opts.tenantId, opts.tenantReservationId, charged, billedTokens),
+      settle(opts.env, "__global__", opts.globalReservationId, charged, billedTokens),
       // The global reservation lives in the __global__ ledger, not the tenant ledger.
     ]);
 
@@ -553,6 +574,98 @@ function extractAssistantText(payload: unknown): string {
       .join("");
   }
   return "";
+}
+
+interface Hold {
+  lane: Lane;
+  tenantReservationId: string;
+  globalReservationId: string;
+  amountUsd: number;
+  tokens: number;
+}
+
+/**
+ * Hold the expected cost of the chosen lane. If the minute bucket is full, try the
+ * next cheaper lane before refusing. Only a day, task or request cap is a hard stop.
+ */
+async function holdBudget(
+  env: Env,
+  auth: AuthContext,
+  taskId: string,
+  chosen: Lane,
+  candidates: Lane[],
+  inputTokens: number,
+  maxOutput: number,
+): Promise<{ ok: true; hold: Hold } | { ok: false; failure: ReserveFailure }> {
+  const caps = resolveCaps(env, auth);
+  const cheaper = candidates
+    .filter((lane) => lane.id !== chosen.id)
+    .sort((a, b) => expectedUsd(a, inputTokens, maxOutput) - expectedUsd(b, inputTokens, maxOutput));
+  let failure: ReserveFailure | null = null;
+
+  for (const lane of [chosen, ...cheaper]) {
+    const amountUsd = expectedUsd(lane, inputTokens, maxOutput);
+    const tokens = expectedTokens(lane, inputTokens, maxOutput);
+    const base = { tenantId: auth.tenantId, agentId: auth.agentId, taskId, amount: amountUsd, tokens, caps };
+
+    const tenantRes = await reserve(env, auth.tenantId, { ...base, scope: "tenant" });
+    if (!tenantRes.ok) {
+      failure = { ...tenantRes, laneId: lane.id };
+      continue;
+    }
+
+    const globalRes = await reserve(env, "__global__", { ...base, scope: "global" });
+    if (!globalRes.ok) {
+      await release(env, auth.tenantId, tenantRes.reservationId);
+      failure = { ...globalRes, laneId: lane.id };
+      continue;
+    }
+
+    return {
+      ok: true,
+      hold: {
+        lane,
+        tenantReservationId: tenantRes.reservationId,
+        globalReservationId: globalRes.reservationId,
+        amountUsd,
+        tokens,
+      },
+    };
+  }
+
+  return {
+    ok: false,
+    failure: failure ?? {
+      ok: false,
+      kind: "deny",
+      code: "budget_unavailable",
+      message: "No lane could hold a budget reservation.",
+    },
+  };
+}
+
+/** A throttle is a 429 with retry-after. Only a real budget cap is a 402. */
+function budgetError(failure: ReserveFailure): RouterError {
+  if (failure.kind === "throttle") {
+    const retryMs = Math.max(250, Math.floor(failure.retryAfterMs ?? 1000));
+    return new RouterError(
+      429,
+      "rate_limited",
+      failure.message,
+      {
+        reason: failure.code,
+        retry_after_ms: retryMs,
+        available_usd: failure.availableUsd ?? null,
+        available_tokens: failure.availableTokens ?? null,
+      },
+      { "retry-after": String(Math.max(1, Math.ceil(retryMs / 1000))) },
+    );
+  }
+  return new RouterError(402, failure.code, failure.message, { reason: failure.code });
+}
+
+function downgradeHeaders(downgraded: boolean, laneId: string): Record<string, string> {
+  return downgraded ? { "x-tisr-downgrade": laneId } : {};
 }
 
 async function deriveSessionId(agentId: string, messages: Array<Record<string, unknown>>): Promise<string> {

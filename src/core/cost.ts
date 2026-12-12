@@ -50,6 +50,38 @@ export function worstCaseUsd(
   return priceFor(lane, inputTokens, maxOutputTokens * reasoningMultiplier(lane));
 }
 
+// A reserve is a guess, not the worst case. Most turns use a small part of the
+// output cap, so a worst-case hold blocks the next call for no reason.
+const EXPECTED_OUTPUT_SHARE = 0.2;
+const EXPECTED_OUTPUT_REASONING_SHARE = 0.25;
+
+export function expectedOutputTokens(
+  lane: Pick<Lane, "capabilities">,
+  maxOutputTokens: number,
+): number {
+  const cap = Math.max(1, maxOutputTokens);
+  const share = lane.capabilities.includes("reasoning")
+    ? EXPECTED_OUTPUT_REASONING_SHARE
+    : EXPECTED_OUTPUT_SHARE;
+  return Math.max(64, Math.min(cap, Math.round(cap * share)));
+}
+
+export function expectedUsd(
+  lane: Pick<Lane, "input_usd_per_mtok" | "output_usd_per_mtok" | "cached_input_usd_per_mtok" | "capabilities">,
+  inputTokens: number,
+  maxOutputTokens: number,
+): number {
+  return priceFor(lane, inputTokens, expectedOutputTokens(lane, maxOutputTokens));
+}
+
+export function expectedTokens(
+  lane: Pick<Lane, "capabilities">,
+  inputTokens: number,
+  maxOutputTokens: number,
+): number {
+  return Math.max(0, inputTokens) + expectedOutputTokens(lane, maxOutputTokens);
+}
+
 export function actualCostUsd(
   lane: Pick<Lane, "input_usd_per_mtok" | "output_usd_per_mtok" | "cached_input_usd_per_mtok">,
   usage: Usage,
