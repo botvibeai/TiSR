@@ -1,0 +1,561 @@
+import type { Context } from "hono";
+import { z } from "zod";
+import type { Env, Lane } from "../types";
+import { authenticate, resolveCaps } from "../core/auth";
+import { loadLanes, laneUsable } from "../core/catalog";
+import { chooseLane, lastUserText } from "../core/router";
+import { actualCostUsd, estimateInputTokens, readUsage } from "../core/cost";
+import { classifyError, dispatch, retryAfterMs } from "../core/dispatch";
+import { exactCacheKey, readExactCache, writeExactCache } from "../core/cache";
+import { release, reserve, sessionCall, settle } from "../core/budget";
+import { injectMemory, recallMemory, rememberTurn, wantsMemory } from "../core/memory";
+import { RouterError } from "../core/errors";
+import { redactSecrets, sha256Hex } from "../core/util";
+
+const MessageSchema = z.object({
+  role: z.string().min(1),
+  content: z.unknown().optional(),
+  name: z.string().optional(),
+  tool_calls: z.unknown().optional(),
+  tool_call_id: z.string().optional(),
+}).passthrough();
+
+const ChatSchema = z.object({
+  model: z.string().min(1).max(200).optional(),
+  messages: z.array(MessageSchema).min(1),
+  temperature: z.number().min(0).max(2).optional(),
+  top_p: z.number().min(0).max(1).optional(),
+  max_tokens: z.number().int().positive().max(200_000).optional(),
+  max_completion_tokens: z.number().int().positive().max(200_000).optional(),
+  stream: z.boolean().optional(),
+  tools: z.array(z.unknown()).optional(),
+  response_format: z.unknown().optional(),
+  stream_options: z.unknown().optional(),
+  n: z.number().int().min(1).max(4).optional(),
+}).passthrough();
+
+interface SessionSnapshot {
+  lastLaneId?: string;
+  prefixTokens: number;
+  turns: number;
+}
+
+interface RequestLog {
+  requestId: string;
+  tenantId: string;
+  agentId: string;
+  sessionId: string;
+  laneId: string;
+  requestedModel: string;
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  savedUsd: number;
+  cacheStatus: string;
+  status: number;
+  latencyMs: number;
+  reason: string;
+  errorCode: string | null;
+}
+
+interface StreamOptions {
+  env: Env;
+  lane: Lane;
+  sessionId: string;
+  userId: string;
+  tenantId: string;
+  agentId: string;
+  inputTokens: number;
+  requestId: string;
+  tenantReservationId: string;
+  globalReservationId: string;
+  messages: Array<Record<string, unknown>>;
+  virtualModel: string;
+  memoryOn: boolean;
+  startedAt: number;
+  reason: string;
+}
+
+export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Response> {
+  const startedAt = Date.now();
+  const requestId = crypto.randomUUID();
+  const auth = await authenticate(c.env, c.req.header("authorization"));
+  if (!auth) {
+    throw new RouterError(401, "invalid_api_key", "Missing or invalid API key. Send Authorization: Bearer tisr_...");
+  }
+
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    throw new RouterError(400, "invalid_json", "The request body must be JSON.");
+  }
+
+  const parsed = ChatSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new RouterError(400, "invalid_request", "Invalid chat request.", parsed.error.issues.slice(0, 5));
+  }
+
+  const body = parsed.data;
+  const virtualModel = body.model ?? "tisr/auto";
+  let messages = body.messages as Array<Record<string, unknown>>;
+  const stream = body.stream === true;
+  const maxOutput = Math.max(1, Math.min(body.max_completion_tokens ?? body.max_tokens ?? 1024, 8192));
+
+  const sessionId = (c.req.header("x-tisr-session") || await deriveSessionId(auth.agentId, messages)).slice(0, 200);
+  const taskId = (c.req.header("x-tisr-task") || sessionId).slice(0, 200);
+  const userId = (c.req.header("x-tisr-user") || auth.tenantId).slice(0, 200);
+
+  const loopKey = await sha256Hex(JSON.stringify({
+    last: messages[messages.length - 1] ?? null,
+    tools: body.tools ?? null,
+  }));
+  const loop = (await sessionCall(c.env, sessionId, "/loop", { hash: loopKey })) as { loop: boolean };
+  if (loop.loop) {
+    throw new RouterError(429, "loop_detected", "This agent repeated the same request too many times. Stop the agent and check its loop.");
+  }
+  const session = (await sessionCall(c.env, sessionId, "/get", {})) as SessionSnapshot;
+
+  const memoryPolicy = auth.agentPolicy.memory !== undefined ? auth.agentPolicy : auth.tenantPolicy;
+  const memoryOn = wantsMemory(c.req.header("x-tisr-memory"), memoryPolicy);
+  let memoryUsed = false;
+  if (memoryOn) {
+    const query = lastUserText(messages).slice(0, 1000);
+    const memory = query
+      ? await recallMemory(c.env, { query, userId, agentId: auth.agentId, sessionId })
+      : null;
+    if (memory) {
+      messages = injectMemory(messages, memory);
+      memoryUsed = true;
+    }
+  }
+
+  const inputTokens = estimateInputTokens(messages, body.tools);
+  const lanes = (await loadLanes(c.env)).filter((lane) => laneUsable(c.env, lane));
+  if (!lanes.length) {
+    throw new RouterError(503, "no_lanes", "No provider key is set. Add a provider key to Cloudflare and redeploy.");
+  }
+
+  const decision = chooseLane(lanes, {
+    virtualModel,
+    messages,
+    tools: body.tools,
+    responseFormat: body.response_format,
+    maxOutputTokens: maxOutput,
+    lastLaneId: session.lastLaneId,
+    prefixTokens: session.prefixTokens || inputTokens,
+    turns: session.turns,
+    dataClass: c.req.header("x-tisr-data-class"),
+  });
+
+  const cacheable = !stream
+    && !memoryUsed
+    && !(body.tools && body.tools.length > 0)
+    && (body.temperature ?? 1) <= 0.1
+    && (body.n ?? 1) === 1;
+  const cacheKey = cacheable
+    ? await exactCacheKey({
+        model: virtualModel,
+        messages,
+        temperature: body.temperature ?? null,
+        top_p: body.top_p ?? null,
+        max_tokens: maxOutput,
+        response_format: body.response_format ?? null,
+        seed: (body as Record<string, unknown>).seed ?? null,
+      })
+    : null;
+
+  if (cacheKey) {
+    const hit = await readExactCache(c.env, cacheKey);
+    if (hit) {
+      c.executionCtx.waitUntil(logRequest(c.env, {
+        requestId,
+        tenantId: auth.tenantId,
+        agentId: auth.agentId,
+        sessionId,
+        laneId: hit.laneId,
+        requestedModel: virtualModel,
+        inputTokens,
+        outputTokens: 0,
+        costUsd: 0,
+        savedUsd: hit.costUsd,
+        cacheStatus: "exact",
+        status: 200,
+        latencyMs: Date.now() - startedAt,
+        reason: decision.reason,
+        errorCode: null,
+      }));
+      c.executionCtx.waitUntil(sessionCall(c.env, sessionId, "/record", {
+        laneId: hit.laneId,
+        prefixTokens: inputTokens,
+      }));
+      return c.json(hit.response, 200, {
+        ...responseHeaders(c.env, hit.laneId, requestId, 0),
+        "x-tisr-cache": "exact",
+        "x-tisr-cost-usd": "0.000000",
+      });
+    }
+  }
+
+  const caps = resolveCaps(c.env, auth);
+  const amount = decision.reserveUsd;
+  const tenantRes = await reserve(c.env, auth.tenantId, {
+    tenantId: auth.tenantId,
+    agentId: auth.agentId,
+    taskId,
+    amount,
+    caps,
+    scope: "tenant",
+  });
+  if (!tenantRes.ok) throw new RouterError(402, tenantRes.code, tenantRes.message);
+
+  const globalRes = await reserve(c.env, "__global__", {
+    tenantId: auth.tenantId,
+    agentId: auth.agentId,
+    taskId,
+    amount,
+    caps,
+    scope: "global",
+  });
+  if (!globalRes.ok) {
+    await release(c.env, auth.tenantId, tenantRes.reservationId);
+    throw new RouterError(402, globalRes.code, globalRes.message);
+  }
+
+  const releaseBoth = async (): Promise<void> => {
+    await Promise.allSettled([
+      release(c.env, auth.tenantId, tenantRes.reservationId),
+      release(c.env, "__global__", globalRes.reservationId),
+    ]);
+  };
+  const settleBoth = async (usd: number): Promise<void> => {
+    await Promise.allSettled([
+      settle(c.env, auth.tenantId, tenantRes.reservationId, usd),
+      settle(c.env, "__global__", globalRes.reservationId, usd),
+    ]);
+  };
+
+  const upstreamBody: Record<string, unknown> = { ...body, messages, stream };
+  if (upstreamBody.max_completion_tokens) upstreamBody.max_completion_tokens = maxOutput;
+  if (upstreamBody.max_tokens) upstreamBody.max_tokens = maxOutput;
+  if (!upstreamBody.max_tokens && !upstreamBody.max_completion_tokens) upstreamBody.max_tokens = maxOutput;
+
+  let upstream: Response | null = null;
+  let lane = decision.lane;
+  let lastError = "";
+
+  for (const candidate of decision.candidates) {
+    if (candidate.id !== decision.lane.id) {
+      const cooling = (await sessionCall(c.env, sessionId, "/cooling", { laneId: candidate.id })) as { cooling: boolean };
+      if (cooling.cooling) continue;
+    }
+
+    try {
+      const response = await dispatch(c.env, candidate, upstreamBody, requestId, auth);
+      if (response.ok) {
+        upstream = response;
+        lane = candidate;
+        break;
+      }
+
+      const text = redactSecrets(await response.text());
+      const cls = classifyError(response.status, text);
+      lastError = `${response.status} ${cls.code}: ${text}`;
+      const cooldown = retryAfterMs(response.headers) ?? cls.cooldownMs;
+      if (cooldown > 0) {
+        c.executionCtx.waitUntil(sessionCall(c.env, sessionId, "/cooldown", {
+          laneId: candidate.id,
+          ms: cooldown,
+        }));
+      }
+
+      if (!cls.retryable) {
+        await releaseBoth();
+        const status = response.status === 400 || response.status === 404 || response.status === 422
+          ? 400
+          : 502;
+        throw new RouterError(status, cls.code, lastError);
+      }
+    } catch (error) {
+      if (error instanceof RouterError) {
+        await releaseBoth();
+        throw error;
+      }
+      lastError = redactSecrets(error instanceof Error ? error.message : String(error));
+      c.executionCtx.waitUntil(sessionCall(c.env, sessionId, "/cooldown", {
+        laneId: candidate.id,
+        ms: 30_000,
+      }));
+    }
+  }
+
+  if (!upstream) {
+    await releaseBoth();
+    throw new RouterError(502, "all_lanes_failed", lastError || "All lanes failed.");
+  }
+
+  if (stream) {
+    if (!upstream.body) {
+      await releaseBoth();
+      throw new RouterError(502, "empty_stream", "The provider returned no stream body.");
+    }
+    const [client, monitor] = upstream.body.tee();
+    c.executionCtx.waitUntil(finalizeStream(monitor, {
+      env: c.env,
+      lane,
+      sessionId,
+      userId,
+      tenantId: auth.tenantId,
+      agentId: auth.agentId,
+      inputTokens,
+      requestId,
+      tenantReservationId: tenantRes.reservationId,
+      globalReservationId: globalRes.reservationId,
+      messages,
+      virtualModel,
+      memoryOn,
+      startedAt,
+      reason: decision.reason,
+    }));
+    return new Response(client, {
+      status: 200,
+      headers: {
+        ...responseHeaders(c.env, lane.id, requestId, amount),
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache",
+        "x-accel-buffering": "no",
+      },
+    });
+  }
+
+  const rawText = await upstream.text();
+  let payload: unknown;
+  try {
+    payload = JSON.parse(rawText);
+  } catch {
+    await releaseBoth();
+    throw new RouterError(502, "provider_bad_json", redactSecrets(rawText.slice(0, 500)));
+  }
+
+  const typed = payload as { error?: unknown; choices?: unknown };
+  if (typed.error || !Array.isArray(typed.choices)) {
+    await releaseBoth();
+    c.executionCtx.waitUntil(sessionCall(c.env, sessionId, "/cooldown", {
+      laneId: lane.id,
+      ms: 60_000,
+    }));
+    throw new RouterError(502, "provider_error_in_200", redactSecrets(JSON.stringify(payload).slice(0, 1000)));
+  }
+
+  const usage = readUsage(payload, inputTokens);
+  const charged = actualCostUsd(lane, usage);
+  await settleBoth(charged);
+
+  const assistantText = extractAssistantText(payload);
+  const toolCalls = (payload as { choices?: Array<{ message?: { tool_calls?: unknown } }> })
+    .choices?.[0]?.message?.tool_calls;
+
+  c.executionCtx.waitUntil(logRequest(c.env, {
+    requestId,
+    tenantId: auth.tenantId,
+    agentId: auth.agentId,
+    sessionId,
+    laneId: lane.id,
+    requestedModel: virtualModel,
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    costUsd: charged,
+    savedUsd: 0,
+    cacheStatus: "none",
+    status: 200,
+    latencyMs: Date.now() - startedAt,
+    reason: decision.reason,
+    errorCode: null,
+  }));
+  c.executionCtx.waitUntil(sessionCall(c.env, sessionId, "/record", {
+    laneId: lane.id,
+    prefixTokens: usage.inputTokens,
+  }));
+
+  if (cacheKey && assistantText && !toolCalls) {
+    c.executionCtx.waitUntil(writeExactCache(c.env, cacheKey, {
+      response: payload,
+      laneId: lane.id,
+      costUsd: charged,
+      createdAt: Date.now(),
+    }));
+  }
+  if (memoryOn) {
+    c.executionCtx.waitUntil(rememberTurn(c.env, {
+      userText: lastUserText(messages),
+      assistantText,
+      userId,
+      agentId: auth.agentId,
+      sessionId,
+      tenantId: auth.tenantId,
+    }));
+  }
+
+  return c.json(payload, 200, {
+    ...responseHeaders(c.env, lane.id, requestId, amount),
+    "x-tisr-cost-usd": charged.toFixed(6),
+  });
+}
+
+async function finalizeStream(stream: ReadableStream<Uint8Array>, opts: StreamOptions): Promise<void> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let content = "";
+  let toolChars = 0;
+  let usage: Record<string, unknown> | null = null;
+  let sawDone = false;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let index = buffer.indexOf("\n\n");
+      while (index >= 0) {
+        const block = buffer.slice(0, index);
+        buffer = buffer.slice(index + 2);
+        for (const line of block.split("\n")) {
+          if (!line.startsWith("data:")) continue;
+          const data = line.slice(5).trim();
+          if (data === "[DONE]") {
+            sawDone = true;
+            continue;
+          }
+          if (!data) continue;
+          try {
+            const chunk = JSON.parse(data) as {
+              usage?: Record<string, unknown>;
+              choices?: Array<{ delta?: { content?: unknown; tool_calls?: unknown } }>;
+            };
+            if (chunk.usage) usage = chunk.usage;
+            const delta = chunk.choices?.[0]?.delta;
+            if (typeof delta?.content === "string") content += delta.content;
+            if (delta?.tool_calls) toolChars += JSON.stringify(delta.tool_calls).length;
+          } catch {
+            // Partial JSON in a chunk is normal. The next block will carry the rest.
+          }
+        }
+        index = buffer.indexOf("\n\n");
+      }
+    }
+  } catch {
+    // The client or the provider can close the stream. Settle what we saw.
+  } finally {
+    const parsed = usage
+      ? readUsage({ usage }, opts.inputTokens)
+      : {
+          inputTokens: opts.inputTokens,
+          outputTokens: Math.ceil((content.length + toolChars) / 4),
+          cachedInputTokens: 0,
+          reasoningTokens: 0,
+        };
+
+    const charged = actualCostUsd(opts.lane, parsed);
+    await Promise.allSettled([
+      settle(opts.env, opts.tenantId, opts.tenantReservationId, charged),
+      settle(opts.env, "__global__", opts.globalReservationId, charged),
+      // The global reservation lives in the __global__ ledger, not the tenant ledger.
+    ]);
+
+    await logRequest(opts.env, {
+      requestId: opts.requestId,
+      tenantId: opts.tenantId,
+      agentId: opts.agentId,
+      sessionId: opts.sessionId,
+      laneId: opts.lane.id,
+      requestedModel: opts.virtualModel,
+      inputTokens: parsed.inputTokens,
+      outputTokens: parsed.outputTokens,
+      costUsd: charged,
+      savedUsd: 0,
+      cacheStatus: "none",
+      status: 200,
+      latencyMs: Date.now() - opts.startedAt,
+      reason: opts.reason,
+      errorCode: sawDone ? null : "stream_incomplete",
+    });
+
+    await sessionCall(opts.env, opts.sessionId, "/record", {
+      laneId: opts.lane.id,
+      prefixTokens: parsed.inputTokens,
+    }).catch(() => undefined);
+
+    if (opts.memoryOn && content) {
+      await rememberTurn(opts.env, {
+        userText: lastUserText(opts.messages),
+        assistantText: content,
+        userId: opts.userId,
+        agentId: opts.agentId,
+        sessionId: opts.sessionId,
+        tenantId: opts.tenantId,
+      }).catch(() => undefined);
+    }
+  }
+}
+
+async function logRequest(env: Env, log: RequestLog): Promise<void> {
+  try {
+    await env.DB.prepare(
+      `INSERT INTO requests (
+        request_id, ts, tenant_id, agent_id, session_id, lane_id, requested_model,
+        tokens_in, tokens_out, cost_usd, saved_usd, cache_status, status, latency_ms,
+        reason_json, error_code
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      log.requestId,
+      Date.now(),
+      log.tenantId,
+      log.agentId,
+      log.sessionId,
+      log.laneId,
+      log.requestedModel,
+      log.inputTokens,
+      log.outputTokens,
+      log.costUsd,
+      log.savedUsd,
+      log.cacheStatus,
+      log.status,
+      log.latencyMs,
+      log.reason,
+      log.errorCode,
+    ).run();
+  } catch (error) {
+    console.error("request log failed", error);
+  }
+}
+
+function responseHeaders(env: Env, laneId: string, requestId: string, reservedUsd: number): Record<string, string> {
+  return {
+    "x-tisr-lane": laneId,
+    "x-tisr-request-id": requestId,
+    "x-tisr-reserved-usd": reservedUsd.toFixed(6),
+    "x-tisr-version": env.ROUTER_VERSION,
+  };
+}
+
+function extractAssistantText(payload: unknown): string {
+  const message = (payload as {
+    choices?: Array<{ message?: { content?: unknown } }>;
+  }).choices?.[0]?.message;
+  if (typeof message?.content === "string") return message.content;
+  if (Array.isArray(message?.content)) {
+    return message.content
+      .map((part) => {
+        const value = part as { text?: unknown };
+        return typeof value.text === "string" ? value.text : "";
+      })
+      .join("");
+  }
+  return "";
+}
+
+async function deriveSessionId(agentId: string, messages: Array<Record<string, unknown>>): Promise<string> {
+  const first = messages.find((message) => message.role === "user") ?? messages[0] ?? {};
+  return sha256Hex(`${agentId}:${JSON.stringify(first)}`);
+}
