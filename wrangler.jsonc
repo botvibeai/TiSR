@@ -1,0 +1,62 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tisr-router",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true
+  },
+  "routes": [
+    {
+      "pattern": "tisr.native1api.com",
+      "custom_domain": true
+    }
+  ],
+  "vars": {
+    "CF_ACCOUNT_ID": "238d310f3765a8e468d03595522a0404",
+    "AI_GATEWAY_ID": "tisr",
+    "ROUTER_VERSION": "0.1.0",
+    "TISR_USER_AGENT": "TiSR/0.1 (+https://tisr.native1api.com)",
+    "DEFAULT_REQUEST_USD": "0.10",
+    "DEFAULT_TASK_USD": "0.30",
+    "DEFAULT_AGENT_DAY_USD": "1.00",
+    "DEFAULT_TENANT_DAY_USD": "3.00",
+    "DEFAULT_GLOBAL_DAY_USD": "10.00",
+    "DEFAULT_AGENT_MINUTE_USD": "0.05",
+    "DEFAULT_AGENT_DAY_REQUESTS": "500",
+    "CACHE_TTL_SECONDS": "3600",
+    "MEM0_BASE_URL": "https://api.mem0.ai"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tisr",
+      "database_id": "REPLACE_WITH_D1_ID"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "CACHE",
+      "id": "REPLACE_WITH_KV_ID"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "BUDGET",
+        "class_name": "BudgetLedger"
+      },
+      {
+        "name": "SESSION",
+        "class_name": "SessionState"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["BudgetLedger", "SessionState"]
+    }
+  ]
+}
