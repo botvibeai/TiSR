@@ -74,7 +74,7 @@ In the Cloudflare dashboard, open **AI Gateway** and create a gateway with the I
 
 Add provider keys in **BYOK** for the providers you use through the gateway (OpenAI, Anthropic, Google, Workers AI). Workers AI uses your Cloudflare account, so it needs no BYOK key. You still need an authenticated gateway token.
 
-Create a Cloudflare API token with **AI Gateway: Edit**. Save it as the `AI_GATEWAY_TOKEN` secret.
+Open the gateway **Settings**, select **Create authentication token**, and save it as the `AI_GATEWAY_TOKEN` secret. A Cloudflare API token with **AI Gateway Run** also works. The token is account-scoped: it can reach every gateway in the account, including any BYOK keys. Keep it secret.
 
 APInex, CometAPI and AI/ML API are **not** supported by AI Gateway. Their keys go in Worker secrets, not in AI Gateway.
 
