@@ -1,0 +1,26 @@
+{
+  "name": "tisr",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "TiSR - Titanium Smart Routing for AI Gateways",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm test",
+    "db:local": "wrangler d1 migrations apply tisr --local",
+    "db:remote": "wrangler d1 migrations apply tisr --remote"
+  },
+  "dependencies": {
+    "hono": "^4.13.26",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260702.1",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.7",
+    "wrangler": "^4.173.1"
+  }
+}
