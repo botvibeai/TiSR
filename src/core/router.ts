@@ -121,11 +121,10 @@ export function chooseLane(lanes: Lane[], request: RouteRequest): RouteDecision 
 
   // Savings are measured against the priciest lane that could serve the request,
   // so a cheap pick shows what the same work would cost without routing.
-  const baselineLane = filtered.reduce((priciest, lane) =>
-    worstCaseUsd(lane, inputTokens, maxOutputTokens) > worstCaseUsd(priciest, inputTokens, maxOutputTokens)
-      ? lane
-      : priciest,
-  );
+  const baselineLane = filtered
+    .map((lane) => ({ lane, cost: worstCaseUsd(lane, inputTokens, maxOutputTokens) }))
+    .reduce((priciest, other) => (other.cost > priciest.cost ? other : priciest))
+    .lane;
 
   return {
     lane: best.lane,

@@ -119,21 +119,20 @@ admin.get("/savings", async (c) => {
      GROUP BY day ORDER BY day ASC`,
   ).bind(...where.params);
 
-  const groupQuery = (column: string) =>
-    db.prepare(
-      `SELECT ${column} AS key, COUNT(*) AS requests,
-              COALESCE(SUM(cost_usd), 0) AS spend_usd,
-              COALESCE(SUM(baseline_usd), 0) AS baseline_usd,
-              COALESCE(SUM(saved_usd), 0) AS saved_usd,
-              COALESCE(SUM(tokens_cached), 0) AS tokens_cached
-       FROM requests WHERE ${where.sql}
-       GROUP BY ${column} ORDER BY spend_usd DESC LIMIT 25`,
-    ).bind(...where.params);
+  const lanesQuery = db.prepare(
+    `SELECT lane_id AS key, COUNT(*) AS requests,
+            COALESCE(SUM(cost_usd), 0) AS spend_usd,
+            COALESCE(SUM(baseline_usd), 0) AS baseline_usd,
+            COALESCE(SUM(saved_usd), 0) AS saved_usd,
+            COALESCE(SUM(tokens_cached), 0) AS tokens_cached
+     FROM requests WHERE ${where.sql}
+     GROUP BY lane_id ORDER BY spend_usd DESC LIMIT 25`,
+  ).bind(...where.params);
 
   const [totals, daily, lanes] = await Promise.all([
     totalsQuery.first<Record<string, unknown>>(),
     dailyQuery.all<Record<string, unknown>>(),
-    groupQuery("lane_id").all<Record<string, unknown>>(),
+    lanesQuery.all<Record<string, unknown>>(),
   ]);
 
   return c.json({
@@ -144,7 +143,7 @@ admin.get("/savings", async (c) => {
       tenant_id: tenantId,
       agent_id: agentId,
     },
-    totals: savingsRow(totals ?? {}),
+    totals: savingsTotals(totals ?? {}),
     daily: (daily.results ?? []).map((row) => ({ day: String(row.day ?? ""), ...savingsGroupRow(row) })),
     lanes: (lanes.results ?? []).map((row) => ({ lane_id: String(row.key ?? "none"), ...savingsGroupRow(row) })),
     note: "baseline_usd is what the same tokens would cost on the priciest lane that could serve the request. saved_usd is baseline_usd minus cost_usd.",
@@ -341,18 +340,12 @@ function savingsFilter(from: number, tenantId: string | null, agentId: string | 
   return { sql: clauses.join(" AND "), params };
 }
 
-function savingsRow(row: Record<string, unknown>): Record<string, unknown> {
+function savingsTotals(row: Record<string, unknown>): Record<string, unknown> {
   const requests = whole(row.requests);
-  const spendUsd = amount(row.spend_usd);
-  const baselineUsd = amount(row.baseline_usd);
-  const savedUsd = amount(row.saved_usd);
   const cacheHits = whole(row.cache_hits);
   return {
     requests,
-    spend_usd: spendUsd,
-    baseline_usd: baselineUsd,
-    saved_usd: savedUsd,
-    savings_pct: baselineUsd > 0 ? Math.round((savedUsd / baselineUsd) * 1000) / 10 : 0,
+    ...savingsFields(row),
     tokens_in: whole(row.tokens_in),
     tokens_out: whole(row.tokens_out),
     tokens_cached: whole(row.tokens_cached),
@@ -363,16 +356,22 @@ function savingsRow(row: Record<string, unknown>): Record<string, unknown> {
 }
 
 function savingsGroupRow(row: Record<string, unknown>): Record<string, unknown> {
+  return {
+    requests: whole(row.requests),
+    ...savingsFields(row),
+    tokens_cached: whole(row.tokens_cached),
+  };
+}
+
+function savingsFields(row: Record<string, unknown>): Record<string, unknown> {
   const spendUsd = amount(row.spend_usd);
   const baselineUsd = amount(row.baseline_usd);
   const savedUsd = amount(row.saved_usd);
   return {
-    requests: whole(row.requests),
     spend_usd: spendUsd,
     baseline_usd: baselineUsd,
     saved_usd: savedUsd,
     savings_pct: baselineUsd > 0 ? Math.round((savedUsd / baselineUsd) * 1000) / 10 : 0,
-    tokens_cached: whole(row.tokens_cached),
   };
 }
 
