@@ -22,7 +22,7 @@ Working now:
 
 - OpenAI-compatible `POST /v1/chat/completions`, streaming and non-streaming.
 - Seeded provider lanes: Workers AI, APInex, CometAPI, AI/ML API.
-- Rules-based `tisr/auto`, `tisr/cheap` and `tisr/frontier` routing.
+- Entropy-based `tisr/auto` routing, plus `tisr/cheap` and `tisr/frontier`.
 - Explicit lane choice by alias, e.g. `comet/gpt-5-mini`.
 - Exact response cache in KV.
 - Per-agent, per-tenant and global daily caps, plus request, task, minute and request-count caps.
@@ -177,6 +177,14 @@ Prices are in USD per 1M tokens. The seed prices come from the live CometAPI cat
 | AI/ML API GPT-4.1 mini | `aiml/openai/gpt-4.1-mini` | 0.40 / 1.60 | 3 | yes |
 
 The two CometAPI promo lanes (`comet:gpt-oss-20b-free`, `comet:kimi-k2.5`) are off until you check them.
+
+### How `tisr/auto` picks a tier
+
+TiSR takes the Shannon entropy of the words in the last user message. A short or repetitive prompt scores low. A long, varied one scores high. The score sets a quality tier from 1 to 4.
+
+Every lane that can serve the request stays in the pool, including free quality-2 lanes. A lane below the tier pays $0.0005 per level in the score. A free lane still wins when the paid lane costs more than that.
+
+`tisr/frontier` keeps a hard floor at quality 4. `tisr/cheap` has no floor.
 
 ### Add or change a lane
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { chooseLane } from "../src/core/router";
+import { chooseLane, entropyScore } from "../src/core/router";
 import type { Lane } from "../src/types";
 
 const base: Lane = {
@@ -56,7 +56,6 @@ const request = {
   messages: [{ role: "user", content: "hello" }],
   maxOutputTokens: 100,
   prefixTokens: 0,
-  turns: 0,
 };
 
 describe("lane selection", () => {
@@ -114,5 +113,46 @@ describe("lane selection", () => {
       messages: [{ role: "user", content: "x".repeat(80_000) }],
     });
     expect(decision.lane.id).toBe("frontier:one");
+  });
+});
+
+const variedText = [
+  "Refactor the budget ledger so every reservation is settled in the same transaction that writes the request row.",
+  "The current code releases the hold on one path and settles it on another, which leaves a window where a parallel call can pass the cap.",
+  "Walk through charge, topUp, settle and applyDelta, then move the tenant and global writes into a single durable object call.",
+  "Keep the public functions the same so the routes do not change, document the new ordering, and add a regression test for the parallel path.",
+].join(" ");
+
+describe("entropy routing", () => {
+  const freeTwo: Lane = {
+    ...base,
+    id: "free:two",
+    provider: "free",
+    input_usd_per_mtok: 0,
+    output_usd_per_mtok: 0,
+    free: 1,
+    quality: 2,
+  };
+
+  it("gives a short prompt the lowest tier", () => {
+    expect(entropyScore("Say pong").tier).toBe(1);
+  });
+
+  it("scores a repetitive prompt below a varied one", () => {
+    const repeated = entropyScore(Array(20).fill("retry the call").join(" "));
+    const varied = entropyScore(variedText);
+    expect(repeated.tier).toBe(1);
+    expect(varied.bits).toBeGreaterThan(repeated.bits);
+    expect(varied.tier).toBeGreaterThanOrEqual(3);
+  });
+
+  it("keeps a free quality-2 lane when a quality-4 lane can serve", () => {
+    const decision = chooseLane([freeTwo, frontier], {
+      ...request,
+      messages: [{ role: "user", content: variedText }],
+      maxOutputTokens: 600,
+    });
+    expect(decision.candidates.map((lane) => lane.id)).toContain("free:two");
+    expect(decision.lane.id).toBe("free:two");
   });
 });
