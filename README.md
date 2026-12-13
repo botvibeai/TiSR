@@ -206,21 +206,23 @@ Defaults, per agent:
 
 | Cap | Default | Where |
 |---|---|---|
-| One request | $0.10 | `DEFAULT_REQUEST_USD` |
-| One task | $0.30 | `DEFAULT_TASK_USD` |
-| One agent, one day | $1.00 | `DEFAULT_AGENT_DAY_USD` |
-| One tenant, one day | $3.00 | `DEFAULT_TENANT_DAY_USD` |
-| All tenants, one day | $10.00 | `DEFAULT_GLOBAL_DAY_USD` |
-| One agent, one minute | $0.05 | `DEFAULT_AGENT_MINUTE_USD` |
+| One request | $0.30 | `DEFAULT_REQUEST_USD` |
+| One task | $2.00 | `DEFAULT_TASK_USD` |
+| One agent, one day | $5.00 | `DEFAULT_AGENT_DAY_USD` |
+| One tenant, one day | $5.00 | `DEFAULT_TENANT_DAY_USD` |
+| All tenants, one day | $25.00 | `DEFAULT_GLOBAL_DAY_USD` |
+| One agent, one minute | $0.50 | `DEFAULT_AGENT_MINUTE_USD` |
+| One agent, tokens per minute | 500000 | `DEFAULT_AGENT_MINUTE_TOKENS` |
 | Requests per agent per day | 500 | `DEFAULT_AGENT_DAY_REQUESTS` |
 
 How it works:
 
-1. Before a call, TiSR estimates the worst-case cost from the input tokens, the output cap and a 2x buffer for reasoning lanes.
-2. It reserves that amount in the Durable Object. The reservation is atomic. Twenty parallel calls cannot all pass the same dollar.
-3. After the call, it settles the real usage and releases the unused amount.
+1. Before a call, TiSR estimates the expected cost: the input tokens plus a share of the output cap. It no longer holds the worst case, because that blocked the next call of a normal run.
+2. It takes that cost and the matching token count from a one-minute bucket. The bucket refills every millisecond and holds one minute of budget. The reservation is atomic, so twenty parallel calls cannot all pass the same dollar.
+3. After the call, it settles the real usage and returns the unused credit to the bucket.
 4. If the provider fails, it releases the reservation.
-5. A loop breaker blocks the same request after 3 tries in 10 minutes. The per-agent request cap also stops free-lane loops.
+5. If the bucket is empty, TiSR tries the next cheaper lane. If no lane fits, it returns 429 with a `retry-after` header and logs the refused call. A day or task cap returns 402.
+6. A loop breaker blocks the same request after 3 tries in 10 minutes. The per-agent request cap also stops free-lane loops.
 
 Change the defaults in `wrangler.jsonc`, or override them for one agent with `policy.caps` when you create it. The admin agent route accepts `policy`, but the safe path is to change the env vars and redeploy.
 

@@ -1,8 +1,30 @@
 import type { Caps, Env } from "../types";
 
+export interface ReserveFailure {
+  ok: false;
+  code: string;
+  kind: "throttle" | "deny";
+  message: string;
+  retryAfterMs?: number;
+  availableUsd?: number;
+  availableTokens?: number;
+  /** The lane that could not be held. Used for the request log. */
+  laneId?: string;
+}
+
 export type BudgetResult =
   | { ok: true; reservationId: string; remaining: unknown }
-  | { ok: false; code: string; message: string };
+  | ReserveFailure;
+
+export interface ReserveInput {
+  tenantId: string;
+  agentId: string;
+  taskId: string;
+  amount: number;
+  tokens: number;
+  caps: Caps;
+  scope: "tenant" | "global";
+}
 
 export async function ledgerCall(
   env: Env,
@@ -25,14 +47,36 @@ export async function ledgerCall(
 export async function reserve(
   env: Env,
   ledgerId: string,
-  input: { tenantId: string; agentId: string; taskId: string; amount: number; caps: Caps; scope: "tenant" | "global" },
+  input: ReserveInput,
 ): Promise<BudgetResult> {
   const result = (await ledgerCall(env, ledgerId, "/reserve", input as unknown as Record<string, unknown>)) as BudgetResult;
   return result;
 }
 
-export async function settle(env: Env, ledgerId: string, reservationId: string, actualUsd: number): Promise<void> {
-  await ledgerCall(env, ledgerId, "/settle", { reservationId, actualUsd });
+export async function topUp(
+  env: Env,
+  ledgerId: string,
+  reservationId: string,
+  extraUsd: number,
+  extraTokens: number,
+  caps: Caps,
+): Promise<BudgetResult> {
+  return (await ledgerCall(env, ledgerId, "/topup", {
+    reservationId,
+    extraUsd,
+    extraTokens,
+    caps,
+  })) as BudgetResult;
+}
+
+export async function settle(
+  env: Env,
+  ledgerId: string,
+  reservationId: string,
+  actualUsd: number,
+  actualTokens = 0,
+): Promise<void> {
+  await ledgerCall(env, ledgerId, "/settle", { reservationId, actualUsd, actualTokens });
 }
 
 export async function release(env: Env, ledgerId: string, reservationId: string): Promise<void> {

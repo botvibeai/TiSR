@@ -37,7 +37,7 @@ app.onError((err, c) => {
   if (err instanceof RouterError) {
     return new Response(JSON.stringify(errorBody(err)), {
       status: err.status,
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...(err.headers ?? {}) },
     });
   }
   console.error("unhandled error", err);

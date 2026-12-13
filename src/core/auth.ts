@@ -52,6 +52,7 @@ export function resolveCaps(env: Env, auth: AuthContext): Caps {
     tenantDayUsd: nonNegative(policyCaps.tenantDayUsd, env.DEFAULT_TENANT_DAY_USD),
     globalDayUsd: nonNegative(policyCaps.globalDayUsd, env.DEFAULT_GLOBAL_DAY_USD),
     agentMinuteUsd: nonNegative(policyCaps.agentMinuteUsd, env.DEFAULT_AGENT_MINUTE_USD),
+    agentMinuteTokens: Math.max(0, Math.floor(nonNegative(policyCaps.agentMinuteTokens, env.DEFAULT_AGENT_MINUTE_TOKENS ?? "500000"))),
     agentDayRequests: Math.max(1, Math.floor(nonNegative(policyCaps.agentDayRequests, env.DEFAULT_AGENT_DAY_REQUESTS))),
   };
 }

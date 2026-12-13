@@ -27,6 +27,7 @@ export interface Env {
   DEFAULT_TENANT_DAY_USD: string;
   DEFAULT_GLOBAL_DAY_USD: string;
   DEFAULT_AGENT_MINUTE_USD: string;
+  DEFAULT_AGENT_MINUTE_TOKENS: string;
   DEFAULT_AGENT_DAY_REQUESTS: string;
   CACHE_TTL_SECONDS: string;
 }
@@ -62,6 +63,8 @@ export interface Caps {
   tenantDayUsd: number;
   globalDayUsd: number;
   agentMinuteUsd: number;
+  /** Tokens per minute for one agent. 0 turns the token limit off. */
+  agentMinuteTokens: number;
   agentDayRequests: number;
 }
 
