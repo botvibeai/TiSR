@@ -89,11 +89,14 @@ export function injectMemory(
   memory: string,
 ): Array<Record<string, unknown>> {
   const copy = messages.map((message) => ({ ...message }));
-  let index = 0;
-  while (index < copy.length && copy[index].role === "system") index += 1;
-  copy.splice(index, 0, {
+  const block = {
     role: "system",
     content: `Known facts from memory. Use them only when they are relevant to this task:\n${memory}`,
-  });
+  };
+  // Put the block next to the newest user turn, not after the leading system
+  // messages. Then the cached prefix stays identical and the provider cache lives.
+  const lastUser = copy.map((message) => message.role).lastIndexOf("user");
+  const at = lastUser === copy.length - 1 ? lastUser : copy.length;
+  copy.splice(at, 0, block);
   return copy;
 }
