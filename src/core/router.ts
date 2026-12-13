@@ -2,7 +2,6 @@ import type { Lane } from "../types";
 import { laneAlias, isPriced } from "./catalog";
 import { estimateInputTokens, switchPenaltyUsd, worstCaseUsd } from "./cost";
 import { RouterError } from "./errors";
-import { clamp } from "./util";
 
 export const VIRTUAL_MODELS = ["tisr/auto", "tisr/cheap", "tisr/frontier"] as const;
 export const MAX_QUALITY = 4;
@@ -15,7 +14,6 @@ export interface RouteRequest {
   maxOutputTokens: number;
   lastLaneId?: string;
   prefixTokens: number;
-  turns: number;
   dataClass?: string;
 }
 
@@ -24,7 +22,10 @@ export interface RouteDecision {
   candidates: Lane[];
   /** The priciest lane that could serve this request. Used for the savings baseline. */
   baselineLane: Lane;
-  requiredQuality: number;
+  /** Shannon entropy of the prompt words, in bits. */
+  entropyBits: number;
+  /** 1 for short and repetitive prompts, 4 for long and varied ones. */
+  entropyTier: number;
   inputTokens: number;
   maxOutputTokens: number;
   reserveUsd: number;
@@ -43,6 +44,7 @@ export function chooseLane(lanes: Lane[], request: RouteRequest): RouteDecision 
 
   const inputTokens = estimateInputTokens(request.messages, request.tools);
   const maxOutputTokens = Math.max(1, request.maxOutputTokens);
+  const entropy = entropyScore(lastUserText(request.messages));
   const requiredCaps = requiredCapabilities(request);
   const sensitive = request.dataClass === "sensitive";
   const pool = lanes.filter((lane) => lane.enabled === 1 && isPriced(lane));
@@ -62,7 +64,8 @@ export function chooseLane(lanes: Lane[], request: RouteRequest): RouteDecision 
       lane: match,
       candidates: [match],
       baselineLane: match,
-      requiredQuality: match.quality,
+      entropyBits: entropy.bits,
+      entropyTier: entropy.tier,
       inputTokens,
       maxOutputTokens,
       reserveUsd: worstCaseUsd(match, inputTokens, maxOutputTokens),
@@ -70,28 +73,16 @@ export function chooseLane(lanes: Lane[], request: RouteRequest): RouteDecision 
     };
   }
 
-  const requiredQuality = virtualModel === "tisr/cheap"
-    ? 1
-    : virtualModel === "tisr/frontier"
-      ? MAX_QUALITY
-      : complexityScore({
-          text: lastUserText(request.messages),
-          tools: request.tools,
-          maxOutputTokens,
-          turns: request.turns,
-          inputTokens,
-        });
+  // Only tisr/frontier keeps a quality floor: the name promises the best lane.
+  // tisr/auto and tisr/cheap keep every lane that can serve, so free lanes stay in.
+  const entropyTier = virtualModel === "tisr/frontier" ? MAX_QUALITY : entropy.tier;
+  const qualityFloor = virtualModel === "tisr/frontier" ? MAX_QUALITY : 1;
 
-  let filtered = pool.filter((lane) =>
-    lane.quality >= requiredQuality &&
+  const filtered = pool.filter((lane) =>
+    lane.quality >= qualityFloor &&
     canServe(lane, inputTokens, maxOutputTokens, requiredCaps, sensitive),
   );
 
-  if (!filtered.length) {
-    filtered = pool.filter((lane) =>
-      canServe(lane, inputTokens, maxOutputTokens, requiredCaps, sensitive),
-    );
-  }
   if (!filtered.length) {
     throw new RouterError(
       503,
@@ -110,8 +101,8 @@ export function chooseLane(lanes: Lane[], request: RouteRequest): RouteDecision 
       const penalty = switched
         ? switchPenaltyUsd(lane, request.prefixTokens || inputTokens)
         : 0;
-      const qualityBias = (MAX_QUALITY - lane.quality) * 1e-12;
-      return { lane, cost, penalty, score: cost + penalty + qualityBias };
+      const shortfall = Math.max(0, entropyTier - lane.quality);
+      return { lane, cost, penalty, score: cost + penalty + shortfall * QUALITY_STEP_USD };
     })
     .sort((a, b) => a.score - b.score || b.lane.quality - a.lane.quality);
 
@@ -130,13 +121,15 @@ export function chooseLane(lanes: Lane[], request: RouteRequest): RouteDecision 
     lane: best.lane,
     candidates,
     baselineLane,
-    requiredQuality,
+    entropyBits: entropy.bits,
+    entropyTier,
     inputTokens,
     maxOutputTokens,
     reserveUsd,
     reason: JSON.stringify({
       mode: virtualModel,
-      requiredQuality,
+      entropyBits: entropy.bits,
+      entropyTier,
       inputTokens,
       maxOutputTokens,
       estimatedCostUsd: best.cost,
@@ -186,23 +179,41 @@ export function lastUserText(messages: unknown[]): string {
   return "";
 }
 
-export function complexityScore(input: {
-  text: string;
-  tools?: unknown[];
-  maxOutputTokens: number;
-  turns: number;
-  inputTokens: number;
-}): number {
-  let quality = 1;
-  if (input.inputTokens > 8_000) quality += 1;
-  if (input.inputTokens > 30_000) quality += 1;
-  if (Array.isArray(input.tools) && input.tools.length > 0) quality += 1;
-  if (input.maxOutputTokens > 2_000) quality += 1;
-  if (input.turns > 6) quality += 1;
-  if (/\b(code|debug|refactor|architect|analy[sz]e|prove|plan|review|test|migrate|security|optimi[sz]e)\b/i.test(input.text)) {
-    quality += 1;
+/**
+ * How much more the router will pay for one quality level above the entropy tier.
+ * It is small on purpose: a free lane that can serve stays a live option.
+ */
+const QUALITY_STEP_USD = 0.0005;
+const ENTROPY_SAMPLE_WORDS = 200;
+
+export interface EntropyScore {
+  bits: number;
+  tier: number;
+}
+
+/**
+ * Shannon entropy of the words in the prompt. A short or repetitive prompt scores
+ * low, and a long, varied one scores high. This replaces the old keyword counter,
+ * which added a point for every tool call and sent every agent turn to the top tier.
+ */
+export function entropyScore(text: string): EntropyScore {
+  const words = text.toLowerCase().match(/[a-z0-9_]+/g) ?? [];
+  const sample = words.slice(-ENTROPY_SAMPLE_WORDS);
+  if (sample.length < 4) return { bits: 0, tier: 1 };
+
+  const counts = new Map<string, number>();
+  for (const word of sample) counts.set(word, (counts.get(word) ?? 0) + 1);
+
+  let bits = 0;
+  for (const count of counts.values()) {
+    const share = count / sample.length;
+    bits -= share * Math.log2(share);
   }
-  return clamp(quality, 1, MAX_QUALITY);
+  const rounded = Math.round(bits * 100) / 100;
+  return {
+    bits: rounded,
+    tier: rounded >= 6.5 ? 4 : rounded >= 5.5 ? 3 : rounded >= 4 ? 2 : 1,
+  };
 }
 
 function canServe(

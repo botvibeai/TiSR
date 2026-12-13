@@ -147,7 +147,6 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
     maxOutputTokens: maxOutput,
     lastLaneId: session.lastLaneId,
     prefixTokens: session.prefixTokens || inputTokens,
-    turns: session.turns,
     dataClass: c.req.header("x-tisr-data-class"),
   });
 
