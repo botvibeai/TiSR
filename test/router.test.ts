@@ -105,6 +105,19 @@ describe("lane selection", () => {
     expect(decision.lane.id).toBe("warm:one");
   });
 
+  it("keeps the prefix lane when the saving is smaller than the cache loss", () => {
+    const warm: Lane = { ...base, id: "warm:two", provider: "warm", input_usd_per_mtok: 0.09, output_usd_per_mtok: 0.19, quality: 2 };
+    const cold: Lane = { ...base, id: "cold:two", provider: "cold", input_usd_per_mtok: 0.089, output_usd_per_mtok: 0.178, quality: 2 };
+    const prefixRequest = {
+      ...request,
+      messages: [{ role: "system", content: "x".repeat(400) }, { role: "user", content: "go" }],
+      maxOutputTokens: 100,
+      prefixTokens: 200,
+    };
+    expect(chooseLane([cold, warm], prefixRequest).lane.id).toBe("cold:two");
+    expect(chooseLane([cold, warm], { ...prefixRequest, lastLaneId: "warm:two" }).lane.id).toBe("warm:two");
+  });
+
   it("uses a large-context lane when the prompt does not fit", () => {
     const small: Lane = { ...base, id: "small:one", context_tokens: 10_000 };
     const decision = chooseLane([small, frontier], {

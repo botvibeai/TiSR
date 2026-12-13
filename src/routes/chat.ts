@@ -9,6 +9,7 @@ import { classifyError, dispatch, retryAfterMs } from "../core/dispatch";
 import { exactCacheKey, readExactCache, writeExactCache } from "../core/cache";
 import { release, reserve, sessionCall, settle, topUp, type ReserveFailure } from "../core/budget";
 import { injectMemory, recallMemory, rememberTurn, wantsMemory } from "../core/memory";
+import { prefixInfo, readPrefixLane, writePrefixLane } from "../core/prefix";
 import { RouterError } from "../core/errors";
 import { redactSecrets, sha256Hex } from "../core/util";
 
@@ -64,6 +65,7 @@ interface StreamOptions {
   env: Env;
   lane: Lane;
   baselineLane: Lane;
+  prefixHash: string;
   sessionId: string;
   userId: string;
   tenantId: string;
@@ -100,6 +102,7 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
   }
 
   const body = parsed.data;
+  const prefix = await prefixInfo(body.messages, body.tools);
   const virtualModel = body.model ?? "tisr/auto";
   let messages = body.messages as Array<Record<string, unknown>>;
   const stream = body.stream === true;
@@ -118,6 +121,7 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
     throw new RouterError(429, "loop_detected", "This agent repeated the same request too many times. Stop the agent and check its loop.");
   }
   const session = (await sessionCall(c.env, sessionId, "/get", {})) as SessionSnapshot;
+  const prefixLane = await readPrefixLane(c.env, prefix.hash);
 
   const memoryPolicy = auth.agentPolicy.memory !== undefined ? auth.agentPolicy : auth.tenantPolicy;
   const memoryOn = wantsMemory(c.req.header("x-tisr-memory"), memoryPolicy);
@@ -145,7 +149,7 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
     tools: body.tools,
     responseFormat: body.response_format,
     maxOutputTokens: maxOutput,
-    lastLaneId: session.lastLaneId,
+    lastLaneId: session.lastLaneId || prefixLane || undefined,
     prefixTokens: session.prefixTokens || inputTokens,
     dataClass: c.req.header("x-tisr-data-class"),
   });
@@ -200,10 +204,12 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
         laneId: hit.laneId,
         prefixTokens: inputTokens,
       }));
+      c.executionCtx.waitUntil(writePrefixLane(c.env, prefix.hash, hit.laneId));
       return c.json(hit.response, 200, {
-        ...responseHeaders(c.env, hit.laneId, requestId, 0),
+        ...responseHeaders(c.env, hit.laneId, requestId, 0, prefix.tokens),
         "x-tisr-cache": "exact",
         "x-tisr-cost-usd": "0.000000",
+        "x-tisr-cached-tokens": "0",
       });
     }
   }
@@ -335,6 +341,7 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
       env: c.env,
       lane,
       baselineLane: decision.baselineLane,
+      prefixHash: prefix.hash,
       sessionId,
       userId,
       tenantId: auth.tenantId,
@@ -352,7 +359,7 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
     return new Response(client, {
       status: 200,
       headers: {
-        ...responseHeaders(c.env, lane.id, requestId, amount),
+        ...responseHeaders(c.env, lane.id, requestId, amount, prefix.tokens),
         ...downgradeHeaders(downgraded, hold.lane.id),
         "content-type": "text/event-stream; charset=utf-8",
         "cache-control": "no-cache",
@@ -384,6 +391,7 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
   const charged = actualCostUsd(lane, usage);
   const baselineUsd = actualCostUsd(decision.baselineLane, usage);
   await settleBoth(charged, usage.inputTokens + usage.outputTokens + usage.reasoningTokens);
+  c.executionCtx.waitUntil(writePrefixLane(c.env, prefix.hash, lane.id));
 
   const assistantText = extractAssistantText(payload);
   const toolCalls = (payload as { choices?: Array<{ message?: { tool_calls?: unknown } }> })
@@ -434,9 +442,10 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
   }
 
   return c.json(payload, 200, {
-    ...responseHeaders(c.env, lane.id, requestId, amount),
+    ...responseHeaders(c.env, lane.id, requestId, amount, prefix.tokens),
     ...downgradeHeaders(downgraded, hold.lane.id),
     "x-tisr-cost-usd": charged.toFixed(6),
+    "x-tisr-cached-tokens": String(usage.cachedInputTokens),
   });
 }
 
@@ -527,6 +536,7 @@ async function finalizeStream(stream: ReadableStream<Uint8Array>, opts: StreamOp
       laneId: opts.lane.id,
       prefixTokens: parsed.inputTokens,
     }).catch(() => undefined);
+    await writePrefixLane(opts.env, opts.prefixHash, opts.lane.id).catch(() => undefined);
 
     if (opts.memoryOn && content) {
       await rememberTurn(opts.env, {
@@ -574,11 +584,18 @@ async function logRequest(env: Env, log: RequestLog): Promise<void> {
   }
 }
 
-function responseHeaders(env: Env, laneId: string, requestId: string, reservedUsd: number): Record<string, string> {
+function responseHeaders(
+  env: Env,
+  laneId: string,
+  requestId: string,
+  reservedUsd: number,
+  prefixTokens: number,
+): Record<string, string> {
   return {
     "x-tisr-lane": laneId,
     "x-tisr-request-id": requestId,
     "x-tisr-reserved-usd": reservedUsd.toFixed(6),
+    "x-tisr-prefix-tokens": String(prefixTokens),
     "x-tisr-version": env.ROUTER_VERSION,
   };
 }

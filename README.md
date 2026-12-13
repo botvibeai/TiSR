@@ -130,6 +130,8 @@ Response headers tell you what happened:
 - `x-tisr-lane`: the lane that served the call.
 - `x-tisr-cost-usd`: the charged cost.
 - `x-tisr-cache`: `exact` on a cache hit.
+- `x-tisr-prefix-tokens`: the size of the cached prefix block.
+- `x-tisr-cached-tokens`: input tokens the provider served from its own cache.
 - `x-tisr-request-id`: join this to the D1 `requests` row.
 
 ## Point Hermes at it
@@ -185,6 +187,14 @@ TiSR takes the Shannon entropy of the words in the last user message. A short or
 Every lane that can serve the request stays in the pool, including free quality-2 lanes. A lane below the tier pays $0.0005 per level in the score. A free lane still wins when the paid lane costs more than that.
 
 `tisr/frontier` keeps a hard floor at quality 4. `tisr/cheap` has no floor.
+
+### Prefix cache
+
+The leading system messages plus the tool list form the prefix that providers cache. TiSR hashes that block and remembers the lane that served it for one hour. A later request with the same block goes to the same lane, even in another session. Agents that share a system prompt then share a warm prefix.
+
+TiSR also keeps the memory block next to the newest user turn. It used to sit after the leading system messages, which changed the prefix on every turn and threw the provider cache away.
+
+`x-tisr-prefix-tokens` shows the size of the block. `x-tisr-cached-tokens` shows how many input tokens the provider served from its own cache. The request log keeps the same count in `tokens_cached`.
 
 ### Add or change a lane
 
@@ -324,6 +334,7 @@ src/routes/chat.ts        OpenAI-compatible chat, cache, budget, fallback, strea
 src/routes/admin.ts       Agent keys, lanes, usage, budget, kill switch
 src/routes/models.ts      /v1/models
 src/core/router.ts        Lane filters and cost scoring
+src/core/prefix.ts        Prefix fingerprint and prefix to lane map
 src/core/cost.ts          Token and USD math
 src/core/dispatch.ts      Gateway and direct provider calls
 src/do/budget-ledger.ts   Atomic reservations and spend windows
