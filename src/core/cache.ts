@@ -5,6 +5,8 @@ export interface CachedResponse {
   response: unknown;
   laneId: string;
   costUsd: number;
+  /** Output tokens of the first response. Used to price the baseline on a hit. */
+  outputTokens?: number;
   createdAt: number;
 }
 

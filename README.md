@@ -41,7 +41,7 @@ Not built yet: semantic cache, prompt compression, batch deflection, learned rou
 | API and routing | Worker | One request, one decision |
 | Agent keys and usage | D1 | Hashed keys, request log |
 | Exact cache | KV | 1 hour by default |
-| Budget ledger | Durable Object | Holds the worst-case cost before the call |
+| Budget ledger | Durable Object | Holds the expected cost before the call |
 | Session state | Durable Object | Last lane, prefix size, cooldowns, loop hashes |
 | Provider keys, supported lanes | AI Gateway BYOK | OpenAI, Anthropic, Google, Workers AI |
 | Provider keys, APInex / CometAPI / AI/ML API | Worker secrets | AI Gateway cannot call these three |
@@ -245,7 +245,22 @@ curl -s "https://tisr.native1api.com/admin/usage?agent_id=AGENT_ID&limit=50" \
 
 curl -s "https://tisr.native1api.com/admin/budget/botvibe" \
   -H "x-admin-token: $ADMIN_TOKEN"
+
+curl -s "https://tisr.native1api.com/admin/savings?days=7" \
+  -H "x-admin-token: $ADMIN_TOKEN"
 ```
+
+### Savings meter
+
+Each request row now stores `baseline_usd` and `tokens_cached`.
+
+- `baseline_usd` is what the same tokens would cost on the **priciest lane that could serve the request**. A cheap pick or a cache hit shows what the work would cost without routing.
+- `saved_usd` is `baseline_usd` minus `cost_usd`.
+- `tokens_cached` is the input tokens the provider served from its own prompt cache.
+
+`GET /admin/savings?days=7` returns totals, a daily series, and a breakdown by lane. Add `tenant_id` or `agent_id` to narrow the window. `days` is 1 to 90.
+
+`GET /admin/dashboard` serves a small HTML page. The page asks for the admin token and calls `/admin/savings`. The page itself holds no data.
 
 ### Revoke a key
 
@@ -306,6 +321,7 @@ src/core/dispatch.ts      Gateway and direct provider calls
 src/do/budget-ledger.ts   Atomic reservations and spend windows
 src/do/session-state.ts   Lane affinity, cooldowns, loop hashes
 migrations/0001_init.sql  Tables and seeded lanes
+migrations/0002_savings.sql  Baseline cost and cached-token columns
 test/                     Pure cost and routing tests
 ```
 
@@ -315,7 +331,7 @@ test/                     Pure cost and routing tests
 - Prompt compression. Rules-based pruning only, later.
 - Confidence cascade and a learned classifier.
 - Batch API deflection.
-- Dashboard and billing tiers.
+- Billing tiers.
 - Automatic price sync from provider catalogs.
 - Per-provider request limiter. The router reacts to 429 and sets a cooldown; it does not yet keep an exact RPM token bucket.
 - ZDR lanes. The `zdr` column and the `x-tisr-data-class: sensitive` check exist, but no seeded lane is marked ZDR, so sensitive requests fail closed.
@@ -326,4 +342,4 @@ test/                     Pure cost and routing tests
 - Never send secrets or personal data through a reseller lane. Mark those requests `x-tisr-data-class: sensitive`; they will fail closed until you add a ZDR lane.
 - The free APInex lanes share 15 RPM across the whole account. They cannot carry agent fan-out.
 - AI Gateway spend policies are a useful second layer, but they are estimated and cached responses skip them. The Durable Object ledger is the hard guard.
-- The Worker reserves the output cap, not the actual output. A client that disconnects can still be billed by the provider. TiSR settles the estimate in that case.
+- The Worker holds the expected cost, not the actual output. A client that disconnects can still be billed by the provider. TiSR settles the estimate in that case.

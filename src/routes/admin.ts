@@ -10,6 +10,9 @@ import { clamp, slugify } from "../core/util";
 export const admin = new Hono<{ Bindings: Env }>();
 
 admin.use("*", async (c, next) => {
+  // The dashboard page holds no data. It asks for the admin token and then
+  // calls /admin/savings, which stays protected.
+  if (c.req.method === "GET" && c.req.path.endsWith("/dashboard")) return next();
   requireAdmin(c.env, c.req.header("x-admin-token"));
   await next();
 });
@@ -67,17 +70,87 @@ admin.get("/usage", async (c) => {
   const statement = agentId
     ? c.env.DB.prepare(
         `SELECT request_id, ts, tenant_id, agent_id, lane_id, requested_model, tokens_in, tokens_out,
-                cost_usd, saved_usd, cache_status, status, latency_ms, error_code
+                tokens_cached, cost_usd, baseline_usd, saved_usd, cache_status, status, latency_ms, error_code
          FROM requests WHERE agent_id = ? ORDER BY ts DESC LIMIT ?`,
       ).bind(agentId, limit)
     : c.env.DB.prepare(
         `SELECT request_id, ts, tenant_id, agent_id, lane_id, requested_model, tokens_in, tokens_out,
-                cost_usd, saved_usd, cache_status, status, latency_ms, error_code
+                tokens_cached, cost_usd, baseline_usd, saved_usd, cache_status, status, latency_ms, error_code
          FROM requests ORDER BY ts DESC LIMIT ?`,
       ).bind(limit);
   const { results } = await statement.all<Record<string, unknown>>();
   return c.json({ data: results ?? [] });
 });
+
+/**
+ * Savings meter.
+ * baseline_usd is what the same tokens would cost on the priciest lane that could
+ * serve the request. saved_usd is baseline_usd minus cost_usd, so a cheap pick and
+ * a cache hit both show up as savings.
+ */
+admin.get("/savings", async (c) => {
+  const days = clamp(Number(c.req.query("days") ?? 7) || 7, 1, 90);
+  const tenantId = c.req.query("tenant_id") || null;
+  const agentId = c.req.query("agent_id") || null;
+  const from = Date.now() - days * 24 * 60 * 60 * 1000;
+  const where = savingsFilter(from, tenantId, agentId);
+  const db = c.env.DB;
+
+  const totalsQuery = db.prepare(
+    `SELECT COUNT(*) AS requests,
+            COALESCE(SUM(cost_usd), 0) AS spend_usd,
+            COALESCE(SUM(baseline_usd), 0) AS baseline_usd,
+            COALESCE(SUM(saved_usd), 0) AS saved_usd,
+            COALESCE(SUM(tokens_in), 0) AS tokens_in,
+            COALESCE(SUM(tokens_out), 0) AS tokens_out,
+            COALESCE(SUM(tokens_cached), 0) AS tokens_cached,
+            COALESCE(SUM(CASE WHEN cache_status <> 'none' THEN 1 ELSE 0 END), 0) AS cache_hits,
+            COALESCE(SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END), 0) AS refused
+     FROM requests WHERE ${where.sql}`,
+  ).bind(...where.params);
+
+  const dailyQuery = db.prepare(
+    `SELECT date(ts / 1000, 'unixepoch') AS day, COUNT(*) AS requests,
+            COALESCE(SUM(cost_usd), 0) AS spend_usd,
+            COALESCE(SUM(baseline_usd), 0) AS baseline_usd,
+            COALESCE(SUM(saved_usd), 0) AS saved_usd,
+            COALESCE(SUM(tokens_cached), 0) AS tokens_cached
+     FROM requests WHERE ${where.sql}
+     GROUP BY day ORDER BY day ASC`,
+  ).bind(...where.params);
+
+  const lanesQuery = db.prepare(
+    `SELECT lane_id AS key, COUNT(*) AS requests,
+            COALESCE(SUM(cost_usd), 0) AS spend_usd,
+            COALESCE(SUM(baseline_usd), 0) AS baseline_usd,
+            COALESCE(SUM(saved_usd), 0) AS saved_usd,
+            COALESCE(SUM(tokens_cached), 0) AS tokens_cached
+     FROM requests WHERE ${where.sql}
+     GROUP BY lane_id ORDER BY spend_usd DESC LIMIT 25`,
+  ).bind(...where.params);
+
+  const [totals, daily, lanes] = await Promise.all([
+    totalsQuery.first<Record<string, unknown>>(),
+    dailyQuery.all<Record<string, unknown>>(),
+    lanesQuery.all<Record<string, unknown>>(),
+  ]);
+
+  return c.json({
+    window: {
+      days,
+      from: new Date(from).toISOString(),
+      to: new Date().toISOString(),
+      tenant_id: tenantId,
+      agent_id: agentId,
+    },
+    totals: savingsTotals(totals ?? {}),
+    daily: (daily.results ?? []).map((row) => ({ day: String(row.day ?? ""), ...savingsGroupRow(row) })),
+    lanes: (lanes.results ?? []).map((row) => ({ lane_id: String(row.key ?? "none"), ...savingsGroupRow(row) })),
+    note: "baseline_usd is what the same tokens would cost on the priciest lane that could serve the request. saved_usd is baseline_usd minus cost_usd.",
+  });
+});
+
+admin.get("/dashboard", (c) => c.html(DASHBOARD_HTML));
 
 admin.get("/budget/:tenantId", async (c) => {
   const tenantId = c.req.param("tenantId");
@@ -252,3 +325,203 @@ function resolveRpmLimit(value: unknown, fallback: number | null): number | null
   const parsed = Math.floor(Number(value));
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
+
+function savingsFilter(from: number, tenantId: string | null, agentId: string | null): { sql: string; params: unknown[] } {
+  const clauses = ["ts >= ?"];
+  const params: unknown[] = [from];
+  if (tenantId) {
+    clauses.push("tenant_id = ?");
+    params.push(tenantId);
+  }
+  if (agentId) {
+    clauses.push("agent_id = ?");
+    params.push(agentId);
+  }
+  return { sql: clauses.join(" AND "), params };
+}
+
+function savingsTotals(row: Record<string, unknown>): Record<string, unknown> {
+  const requests = whole(row.requests);
+  const cacheHits = whole(row.cache_hits);
+  return {
+    requests,
+    ...savingsFields(row),
+    tokens_in: whole(row.tokens_in),
+    tokens_out: whole(row.tokens_out),
+    tokens_cached: whole(row.tokens_cached),
+    cache_hits: cacheHits,
+    cache_hit_rate_pct: requests > 0 ? Math.round((cacheHits / requests) * 1000) / 10 : 0,
+    refused: whole(row.refused),
+  };
+}
+
+function savingsGroupRow(row: Record<string, unknown>): Record<string, unknown> {
+  return {
+    requests: whole(row.requests),
+    ...savingsFields(row),
+    tokens_cached: whole(row.tokens_cached),
+  };
+}
+
+function savingsFields(row: Record<string, unknown>): Record<string, unknown> {
+  const spendUsd = amount(row.spend_usd);
+  const baselineUsd = amount(row.baseline_usd);
+  const savedUsd = amount(row.saved_usd);
+  return {
+    spend_usd: spendUsd,
+    baseline_usd: baselineUsd,
+    saved_usd: savedUsd,
+    savings_pct: baselineUsd > 0 ? Math.round((savedUsd / baselineUsd) * 1000) / 10 : 0,
+  };
+}
+
+function amount(value: unknown): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? Math.round(parsed * 1e6) / 1e6 : 0;
+}
+
+function whole(value: unknown): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : 0;
+}
+
+const DASHBOARD_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TiSR savings</title>
+<style>
+  :root { color-scheme: dark light; }
+  body { font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; padding: 24px; background: #0f1115; color: #e8eaed; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .muted { color: #9aa0a6; font-size: 13px; }
+  .bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 16px 0; }
+  input, select, button { font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid #333a44; background: #171a21; color: inherit; }
+  button { background: #2563eb; border-color: #2563eb; cursor: pointer; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 24px; }
+  .card { background: #171a21; border: 1px solid #262b33; border-radius: 12px; padding: 14px; }
+  .card .k { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: #9aa0a6; }
+  .card .v { font-size: 22px; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  table { width: 100%; border-collapse: collapse; margin-bottom: 24px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 8px 10px; border-bottom: 1px solid #262b33; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  th { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: #9aa0a6; }
+  h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .05em; color: #9aa0a6; margin: 24px 0 8px; }
+  .err { color: #f87171; margin: 12px 0; }
+  .pos { color: #4ade80; }
+  @media (prefers-color-scheme: light) {
+    body { background: #fff; color: #111; }
+    .card, input, select { background: #f6f7f9; border-color: #d7dbe0; }
+    th, td { border-color: #e6e8eb; }
+  }
+</style>
+</head>
+<body>
+<h1>TiSR savings</h1>
+<p class="muted">What the calls cost, and what they would cost on the priciest lane that could serve them.</p>
+<div class="bar">
+  <input id="token" type="password" placeholder="Admin token" autocomplete="off">
+  <select id="days">
+    <option value="1">1 day</option>
+    <option value="7" selected>7 days</option>
+    <option value="30">30 days</option>
+    <option value="90">90 days</option>
+  </select>
+  <button id="go">Load</button>
+  <span id="status" class="muted"></span>
+</div>
+<p id="error" class="err" hidden></p>
+<div class="cards" id="cards"></div>
+<h2>By day</h2>
+<div id="daily"></div>
+<h2>By lane</h2>
+<div id="lanes"></div>
+<script>
+var tokenInput = document.getElementById('token');
+var daysInput = document.getElementById('days');
+var statusEl = document.getElementById('status');
+var errorEl = document.getElementById('error');
+
+function esc(value) {
+  return String(value).replace(/[&<>"]/g, function (ch) {
+    if (ch === '&') return '&amp;';
+    if (ch === '<') return '&lt;';
+    if (ch === '>') return '&gt;';
+    return '&quot;';
+  });
+}
+function money(value) { return '$' + Number(value || 0).toFixed(4); }
+function int(value) { return Number(value || 0).toLocaleString(); }
+function pct(value) { return Number(value || 0).toFixed(1) + '%'; }
+
+function table(head, rows) {
+  if (!rows.length) return '<p class="muted">No data in this window.</p>';
+  var html = '<table><thead><tr>';
+  head.forEach(function (h) { html += '<th>' + esc(h) + '</th>'; });
+  html += '</tr></thead><tbody>';
+  rows.forEach(function (row) {
+    html += '<tr>';
+    row.forEach(function (cell, index) {
+      html += '<td>' + (index === 0 ? esc(cell) : cell) + '</td>';
+    });
+    html += '</tr>';
+  });
+  return html + '</tbody></table>';
+}
+
+function render(data) {
+  var t = data.totals;
+  var cards = [
+    ['Spend', money(t.spend_usd)],
+    ['Baseline', money(t.baseline_usd)],
+    ['Saved', '<span class="pos">' + money(t.saved_usd) + '</span>'],
+    ['Savings', pct(t.savings_pct)],
+    ['Requests', int(t.requests)],
+    ['Refused', int(t.refused)],
+    ['Cached tokens', int(t.tokens_cached)],
+    ['Cache hit rate', pct(t.cache_hit_rate_pct)]
+  ];
+  document.getElementById('cards').innerHTML = cards.map(function (card) {
+    return '<div class="card"><div class="k">' + esc(card[0]) + '</div><div class="v">' + card[1] + '</div></div>';
+  }).join('');
+
+  document.getElementById('daily').innerHTML = table(
+    ['Day', 'Requests', 'Spend', 'Baseline', 'Saved', 'Cached tokens'],
+    data.daily.map(function (row) {
+      return [row.day, int(row.requests), money(row.spend_usd), money(row.baseline_usd), money(row.saved_usd), int(row.tokens_cached)];
+    })
+  );
+  document.getElementById('lanes').innerHTML = table(
+    ['Lane', 'Requests', 'Spend', 'Baseline', 'Saved', 'Cached tokens'],
+    data.lanes.map(function (row) {
+      return [row.lane_id, int(row.requests), money(row.spend_usd), money(row.baseline_usd), money(row.saved_usd), int(row.tokens_cached)];
+    })
+  );
+}
+
+async function load() {
+  errorEl.hidden = true;
+  statusEl.textContent = 'Loading...';
+  sessionStorage.setItem('tisr_admin', tokenInput.value);
+  try {
+    var res = await fetch('/admin/savings?days=' + encodeURIComponent(daysInput.value), {
+      headers: { 'x-admin-token': tokenInput.value }
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status + '. Check the admin token.');
+    render(await res.json());
+    statusEl.textContent = 'Updated ' + new Date().toLocaleTimeString();
+  } catch (err) {
+    errorEl.hidden = false;
+    errorEl.textContent = err.message;
+    statusEl.textContent = '';
+  }
+}
+
+tokenInput.value = sessionStorage.getItem('tisr_admin') || '';
+document.getElementById('go').addEventListener('click', load);
+daysInput.addEventListener('change', load);
+if (tokenInput.value) load();
+</script>
+</body>
+</html>`;

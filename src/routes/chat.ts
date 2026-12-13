@@ -49,7 +49,9 @@ interface RequestLog {
   requestedModel: string;
   inputTokens: number;
   outputTokens: number;
+  tokensCached: number;
   costUsd: number;
+  baselineUsd: number;
   savedUsd: number;
   cacheStatus: string;
   status: number;
@@ -61,6 +63,7 @@ interface RequestLog {
 interface StreamOptions {
   env: Env;
   lane: Lane;
+  baselineLane: Lane;
   sessionId: string;
   userId: string;
   tenantId: string;
@@ -168,6 +171,13 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
   if (cacheKey) {
     const hit = await readExactCache(c.env, cacheKey);
     if (hit) {
+      const hitOutputTokens = Math.max(0, Math.floor(hit.outputTokens ?? 0));
+      const baselineUsd = actualCostUsd(decision.baselineLane, {
+        inputTokens,
+        outputTokens: hitOutputTokens,
+        cachedInputTokens: 0,
+        reasoningTokens: 0,
+      });
       c.executionCtx.waitUntil(logRequest(c.env, {
         requestId,
         tenantId: auth.tenantId,
@@ -176,9 +186,11 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
         laneId: hit.laneId,
         requestedModel: virtualModel,
         inputTokens,
-        outputTokens: 0,
+        outputTokens: hitOutputTokens,
+        tokensCached: 0,
         costUsd: 0,
-        savedUsd: hit.costUsd,
+        baselineUsd,
+        savedUsd: baselineUsd,
         cacheStatus: "exact",
         status: 200,
         latencyMs: Date.now() - startedAt,
@@ -209,7 +221,9 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
       requestedModel: virtualModel,
       inputTokens,
       outputTokens: 0,
+      tokensCached: 0,
       costUsd: 0,
+      baselineUsd: 0,
       savedUsd: 0,
       cacheStatus: "none",
       status: error.status,
@@ -321,6 +335,7 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
     c.executionCtx.waitUntil(finalizeStream(monitor, {
       env: c.env,
       lane,
+      baselineLane: decision.baselineLane,
       sessionId,
       userId,
       tenantId: auth.tenantId,
@@ -368,6 +383,7 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
 
   const usage = readUsage(payload, inputTokens);
   const charged = actualCostUsd(lane, usage);
+  const baselineUsd = actualCostUsd(decision.baselineLane, usage);
   await settleBoth(charged, usage.inputTokens + usage.outputTokens + usage.reasoningTokens);
 
   const assistantText = extractAssistantText(payload);
@@ -383,8 +399,10 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
     requestedModel: virtualModel,
     inputTokens: usage.inputTokens,
     outputTokens: usage.outputTokens,
+    tokensCached: usage.cachedInputTokens,
     costUsd: charged,
-    savedUsd: 0,
+    baselineUsd,
+    savedUsd: Math.max(0, baselineUsd - charged),
     cacheStatus: "none",
     status: 200,
     latencyMs: Date.now() - startedAt,
@@ -401,6 +419,7 @@ export async function handleChat(c: Context<{ Bindings: Env }>): Promise<Respons
       response: payload,
       laneId: lane.id,
       costUsd: charged,
+      outputTokens: usage.outputTokens,
       createdAt: Date.now(),
     }));
   }
@@ -477,6 +496,7 @@ async function finalizeStream(stream: ReadableStream<Uint8Array>, opts: StreamOp
         };
 
     const charged = actualCostUsd(opts.lane, parsed);
+    const baselineUsd = actualCostUsd(opts.baselineLane, parsed);
     const billedTokens = parsed.inputTokens + parsed.outputTokens + parsed.reasoningTokens;
     await Promise.allSettled([
       settle(opts.env, opts.tenantId, opts.tenantReservationId, charged, billedTokens),
@@ -493,8 +513,10 @@ async function finalizeStream(stream: ReadableStream<Uint8Array>, opts: StreamOp
       requestedModel: opts.virtualModel,
       inputTokens: parsed.inputTokens,
       outputTokens: parsed.outputTokens,
+      tokensCached: parsed.cachedInputTokens,
       costUsd: charged,
-      savedUsd: 0,
+      baselineUsd,
+      savedUsd: Math.max(0, baselineUsd - charged),
       cacheStatus: "none",
       status: 200,
       latencyMs: Date.now() - opts.startedAt,
@@ -525,9 +547,9 @@ async function logRequest(env: Env, log: RequestLog): Promise<void> {
     await env.DB.prepare(
       `INSERT INTO requests (
         request_id, ts, tenant_id, agent_id, session_id, lane_id, requested_model,
-        tokens_in, tokens_out, cost_usd, saved_usd, cache_status, status, latency_ms,
-        reason_json, error_code
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        tokens_in, tokens_out, tokens_cached, cost_usd, baseline_usd, saved_usd,
+        cache_status, status, latency_ms, reason_json, error_code
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(
       log.requestId,
       Date.now(),
@@ -538,7 +560,9 @@ async function logRequest(env: Env, log: RequestLog): Promise<void> {
       log.requestedModel,
       log.inputTokens,
       log.outputTokens,
+      log.tokensCached,
       log.costUsd,
+      log.baselineUsd,
       log.savedUsd,
       log.cacheStatus,
       log.status,
