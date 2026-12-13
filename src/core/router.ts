@@ -22,6 +22,8 @@ export interface RouteRequest {
 export interface RouteDecision {
   lane: Lane;
   candidates: Lane[];
+  /** The priciest lane that could serve this request. Used for the savings baseline. */
+  baselineLane: Lane;
   requiredQuality: number;
   inputTokens: number;
   maxOutputTokens: number;
@@ -59,6 +61,7 @@ export function chooseLane(lanes: Lane[], request: RouteRequest): RouteDecision 
     return {
       lane: match,
       candidates: [match],
+      baselineLane: match,
       requiredQuality: match.quality,
       inputTokens,
       maxOutputTokens,
@@ -116,9 +119,18 @@ export function chooseLane(lanes: Lane[], request: RouteRequest): RouteDecision 
   const reserveUsd = Math.max(...candidates.map((lane) => worstCaseUsd(lane, inputTokens, maxOutputTokens)));
   const best = scored[0];
 
+  // Savings are measured against the priciest lane that could serve the request,
+  // so a cheap pick shows what the same work would cost without routing.
+  const baselineLane = filtered.reduce((priciest, lane) =>
+    worstCaseUsd(lane, inputTokens, maxOutputTokens) > worstCaseUsd(priciest, inputTokens, maxOutputTokens)
+      ? lane
+      : priciest,
+  );
+
   return {
     lane: best.lane,
     candidates,
+    baselineLane,
     requiredQuality,
     inputTokens,
     maxOutputTokens,
@@ -131,6 +143,7 @@ export function chooseLane(lanes: Lane[], request: RouteRequest): RouteDecision 
       estimatedCostUsd: best.cost,
       switchPenaltyUsd: best.penalty,
       switched: Boolean(request.lastLaneId && request.lastLaneId !== best.lane.id),
+      baselineLane: baselineLane.id,
       candidates: candidates.map((lane) => lane.id),
     }),
   };
